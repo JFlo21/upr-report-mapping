@@ -162,8 +162,9 @@ def week_start(date_obj):
     days_since_sunday = (date_obj.weekday() + 1) % 7
     return date_obj - timedelta(days=days_since_sunday)
 
-def is_past_week(date_str):
-    """Checks if a date string is before the start of the current week."""
+def is_one_week_behind(date_str):
+    """Checks if a date string is before the start of the week that ended 1 week ago.
+    PROMAX should always be 1 week behind the current weekending date."""
     if not date_str:
         return False
     today = datetime.now()
@@ -171,9 +172,10 @@ def is_past_week(date_str):
         date_val = parse_date(str(date_str))
     except Exception:
         return False
-    # Start of current week (Sunday)
-    current_week_start = week_start(today)
-    return date_val < current_week_start
+    # Start of the week that ended 1 week ago (2 weeks ago from today)
+    # If today is 09/28 (Sunday), we want to accumulate up to 09/21 (previous Sunday)
+    two_weeks_ago_start = week_start(today) - timedelta(days=7)
+    return date_val <= two_weeks_ago_start
 
 # ---- MAIN WORKFLOW ----
 def main():
@@ -232,10 +234,10 @@ def main():
                     except:
                         has_promax = False
                 
-                has_past_date = is_past_week(week_ending)
+                has_past_date = is_one_week_behind(week_ending)
                 if has_past_date:
                     rows_with_past_dates += 1
-                
+
                 if not promax_val or not has_past_date:
                     continue
                     
@@ -279,56 +281,110 @@ def main():
         non_null_count = df[col].notna().sum()
         print(f"  {col}: {non_null_count}/{len(df)} non-null values")
 
-    # 3. Group and consolidate records by foreman/job combination
-    print('\n=== STEP 3: GROUPING RECORDS BY FOREMAN/JOB COMBINATION ===')
-    print("Logic: Consolidate all line items into one summary record per [Job Number + Foreman + Work Release]")
-    print("Each group will sum PROMAX values and use most recent dates")
-    
-    unique_key_cols = ['Job Number', 'Foreman', 'Work Release']
-    print(f"Grouping criteria: {unique_key_cols}")
-    
-    # Group records by the unique combination
-    grouped_records = {}
+    # 3. Group and consolidate records with start-stop foreman logic
+    print('\n=== STEP 3: GROUPING RECORDS WITH FOREMAN TRANSITIONS ===')
+    print("Logic: Track foreman changes for each Work Release # - create separate entries for each foreman")
+    print("Only accumulate PROMAX for the current foreman, not historical foremen")
+    print("Add completion date logic when 'Date of Completion?' exists on source")
+
+    # Group by Work Release # first, then track foreman transitions
+    work_release_groups = {}
     for _, rec in df.iterrows():
-        key = tuple(rec.get(col, None) for col in unique_key_cols)
-        if key not in grouped_records:
-            grouped_records[key] = []
-        grouped_records[key].append(rec)
+        work_release = rec.get('Work Release', None)
+        if work_release not in work_release_groups:
+            work_release_groups[work_release] = []
+        work_release_groups[work_release].append(rec)
+
+    print(f"Found {len(work_release_groups)} unique Work Release # combinations")
     
-    print(f"\n📊 GROUPING ANALYSIS:")
-    print(f"  Found {len(grouped_records)} unique job/foreman combinations")
-    print(f"  Consolidating {len(records)} individual line items into {len(grouped_records)} summary records")
-    
-    # Create consolidated records
+    # Create consolidated records with foreman transition logic
     consolidated_records = []
-    for key, group_records in grouped_records.items():
-        job_num, foreman, work_release = key
-        
-        # Sum up all PROMAX values for this group
-        total_promax = sum(float(r.get('PROMAX', 0)) for r in group_records if r.get('PROMAX'))
-        
-        # Use the most recent dates and other fields from the last record
-        latest_record = max(group_records, key=lambda x: x.get('Weekly Reference Logged Date', ''))
-        
-        # Create consolidated record
-        consolidated_record = {
-            'PROMAX': total_promax,
-            'Job Number': job_num,
-            'Foreman': foreman,
-            'Work Release': work_release,
-            'Work Order': latest_record.get('Work Order', ''),
-            'Start Date': latest_record.get('Start Date', ''),
-            'Scope Number': latest_record.get('Scope Number', ''),
-            'Location': latest_record.get('Location', ''),
-            'Crew': latest_record.get('Crew', ''),
-            '% of Completion': latest_record.get('% of Completion', ''),
-            'Weekly Reference Logged Date': latest_record.get('Weekly Reference Logged Date', ''),
-            'Expected Time of Completion': latest_record.get('Expected Time of Completion', ''),
-            'Snapshot Date': latest_record.get('Snapshot Date', ''),
-            'Work Request #': latest_record.get('Work Request #', '')
-        }
-        
-        consolidated_records.append(consolidated_record)
+    for work_release, group_records in work_release_groups.items():
+        if not work_release:
+            continue
+
+        # Sort records by date to track foreman transitions chronologically
+        sorted_records = sorted(group_records, key=lambda x: x.get('Weekly Reference Logged Date', ''))
+
+        # Track the current foreman and accumulate PROMAX only for current foreman
+        current_foreman = None
+        current_promax = 0.0
+        foreman_start_date = None
+        completion_date = None
+
+        # Use the most recent record for other fields
+        latest_record = sorted_records[-1] if sorted_records else None
+
+        for record in sorted_records:
+            record_foreman = record.get('Foreman', '')
+            record_date = record.get('Weekly Reference Logged Date', '')
+            record_promax = float(record.get('PROMAX', 0)) if record.get('PROMAX') else 0.0
+
+            # Check if this record has a completion date
+            if completion_date is None:  # Only set completion date once
+                source_completion = record.get('Date of Completion?', '')  # Assuming this column name
+                if source_completion:
+                    completion_date = source_completion
+
+            # Check if foreman has changed
+            if current_foreman != record_foreman:
+                # Save previous foreman's record if it exists
+                if current_foreman is not None:
+                    consolidated_record = {
+                        'PROMAX': current_promax,
+                        'Job Number': latest_record.get('Job Number', '') if latest_record else '',
+                        'Foreman': current_foreman,
+                        'Work Release': work_release,
+                        'Work Order': latest_record.get('Work Order', '') if latest_record else '',
+                        'Start Date': foreman_start_date or (latest_record.get('Start Date', '') if latest_record else ''),
+                        'Scope Number': latest_record.get('Scope Number', '') if latest_record else '',
+                        'Location': latest_record.get('Location', '') if latest_record else '',
+                        'Crew': latest_record.get('Crew', '') if latest_record else '',
+                        '% of Completion': latest_record.get('% of Completion', '') if latest_record else '',
+                        'Weekly Reference Logged Date': latest_record.get('Weekly Reference Logged Date', '') if latest_record else '',
+                        'Expected Time of Completion': latest_record.get('Expected Time of Completion', '') if latest_record else '',
+                        'Snapshot Date': latest_record.get('Snapshot Date', '') if latest_record else '',
+                        'Work Request #': latest_record.get('Work Request #', '') if latest_record else ''
+                    }
+
+                    # Add completion date if this foreman completed the job
+                    if completion_date:
+                        consolidated_record['Completion Date'] = completion_date
+
+                    consolidated_records.append(consolidated_record)
+
+                # Start tracking new foreman
+                current_foreman = record_foreman
+                current_promax = record_promax
+                foreman_start_date = record_date
+            else:
+                # Same foreman, add to current PROMAX total
+                current_promax += record_promax
+
+        # Add the final foreman record
+        if current_foreman is not None:
+            consolidated_record = {
+                'PROMAX': current_promax,
+                'Job Number': latest_record.get('Job Number', '') if latest_record else '',
+                'Foreman': current_foreman,
+                'Work Release': work_release,
+                'Work Order': latest_record.get('Work Order', '') if latest_record else '',
+                'Start Date': foreman_start_date or (latest_record.get('Start Date', '') if latest_record else ''),
+                'Scope Number': latest_record.get('Scope Number', '') if latest_record else '',
+                'Location': latest_record.get('Location', '') if latest_record else '',
+                'Crew': latest_record.get('Crew', '') if latest_record else '',
+                '% of Completion': latest_record.get('% of Completion', '') if latest_record else '',
+                'Weekly Reference Logged Date': latest_record.get('Weekly Reference Logged Date', '') if latest_record else '',
+                'Expected Time of Completion': latest_record.get('Expected Time of Completion', '') if latest_record else '',
+                'Snapshot Date': latest_record.get('Snapshot Date', '') if latest_record else '',
+                'Work Request #': latest_record.get('Work Request #', '') if latest_record else ''
+            }
+
+            # Add completion date if this foreman completed the job
+            if completion_date:
+                consolidated_record['Completion Date'] = completion_date
+
+            consolidated_records.append(consolidated_record)
     
     # Show sample of consolidated data
     print(f"\n📋 SAMPLE OF {len(consolidated_records)} CONSOLIDATED RECORDS:")
@@ -344,38 +400,43 @@ def main():
     for i, rec in enumerate(sorted_by_revenue[:5]):
         print(f"  #{i+1}: Job {rec['Job Number']} + {rec['Foreman']} = ${rec['PROMAX']:,.2f}")
     
-    # Check against archive for duplicates
+    # Check against archive for duplicates - now using Work Release + Foreman as key
     print('\n=== STEP 4: CHECKING CONSOLIDATED RECORDS AGAINST ARCHIVE ===')
-    
+    print("Using Work Release + Foreman as duplicate detection key (allowing multiple foremen per Work Release)")
+
+    # New duplicate detection key - allow multiple foremen per Work Release
+    unique_key_cols = ['Work Release', 'Foreman']
+
     try:
         archive_keys, effective_key_cols = get_archive_existing_keys(ss_client, ARCHIVE_SHEET_ID, unique_key_cols)
         
         new_consolidated_rows = []
         existing_transitions = 0
-        
+
         for rec in consolidated_records:
             key = tuple(rec.get(col, None) for col in effective_key_cols)
             if key not in archive_keys:
                 new_consolidated_rows.append(rec)
             else:
                 existing_transitions += 1
-        
+
         print(f"\n📈 CONSOLIDATION RESULTS:")
         print(f"  Existing job/foreman combinations in archive: {len(archive_keys)}")
         print(f"  New job/foreman combinations to add: {len(new_consolidated_rows)}")
         print(f"  Combinations that already exist: {existing_transitions}")
-        
+
         if new_consolidated_rows:
             print(f"\n📋 NEW CONSOLIDATED RECORDS TO ADD:")
             for i, rec in enumerate(new_consolidated_rows[:5]):
                 print(f"  Record {i+1}: Job {rec['Job Number']} + {rec['Foreman']} = ${rec['PROMAX']:,.2f}")
             if len(new_consolidated_rows) > 5:
                 print(f"    ... and {len(new_consolidated_rows)-5} more records")
-            
+
             # Update the records list to use consolidated data
-            records = new_consolidated_rows
             new_rows = new_consolidated_rows
-    
+        else:
+            new_rows = []
+
     except Exception as e:
         print(f"❌ ERROR checking archive: {e}")
         # Proceed with all consolidated records if archive check fails
@@ -412,6 +473,7 @@ def main():
             archive_col_mapping = {
                 'Work Request #': 'Work Request',  # Archive uses "Work Request" not "Work Request #"
                 'Work Release': 'Work Release #'   # Check if "Work Release #" exists in archive
+                # Add completion date mapping if it exists
             }
             
             # Check if all required columns exist in archive (with mapping)
